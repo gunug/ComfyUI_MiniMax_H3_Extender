@@ -2600,10 +2600,19 @@ def _generate_ref2va_anchor(
     )
     sampled = _sample_h3(model, cond, latent, int(seed), str(sampler_name), str(scheduler), int(steps), 1.0)
     video, _ = _streams_from_latent(sampled, "samples")
+    # Decode ONLY the first latent step (= one pixel frame). Decoding the
+    # whole 22-frame clip while the H3 DiT is still resident overflowed 24 GB
+    # VRAM into shared memory and stalled for 10-60+ minutes. The anchor shot
+    # is near-static, so frame 0 is as good as the middle frame.
+    video = video[:, :, :1].contiguous()
+    comfy.model_management.free_memory(
+        6 * 1024 ** 3, comfy.model_management.get_torch_device()
+    )
+    comfy.model_management.soft_empty_cache()
     images = vae.decode(video)
     if images.ndim == 5:
         images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
-    frame = images[images.shape[0] // 2].clamp(0, 1)
+    frame = images[0].clamp(0, 1)
     pixels = (frame.cpu().numpy() * 255.0).round().astype("uint8")
     temp_png = _project_temp_root() / f"anchor_{uuid.uuid4().hex}.png"
     try:
