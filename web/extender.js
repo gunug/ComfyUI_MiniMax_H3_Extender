@@ -726,6 +726,10 @@ function restoreIncomingInputLinks(node, snapshot) {
 }
 
 function normalizeDynamicReferenceInputOrder(node, linkSnapshot = null) {
+    // LOCAL PATCH: visual-only reorder re-indexed link target slots against an
+    // inputs array without widget sockets (frontend 1.59 dev), shifting cables
+    // onto run_mode/width/etc. Skip the cosmetic reorder entirely.
+    if (!globalThis.__h3ExtenderAllowReorder) return false;
     // addInput() always appends sockets, so an autogrown ref_audio_3 could end up
     // below the already-visible video sockets. Rebuild only the visual socket
     // order after each sync while preserving the exact input objects and cables.
@@ -1121,6 +1125,11 @@ function normalizeClipList(rawClips) {
         first_source: (i > 0 && String(c?.first_source || "manual") === "previous_clip")
             ? "previous_clip"
             : "manual",
+        // Keyframe Anchor mode (fork, Ref2VA only): preserve through UI round-trips.
+        anchor_prompt: String(c?.anchor_prompt || ""),
+        anchor_frame_idx: Number.isFinite(Number(c?.anchor_frame_idx)) && c?.anchor_frame_idx !== null && c?.anchor_frame_idx !== ""
+            ? Math.trunc(Number(c.anchor_frame_idx))
+            : null,
     }));
 }
 

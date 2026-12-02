@@ -2515,6 +2515,115 @@ def _make_ref2va_conditioning(
 
 
 
+def _append_ref2va_anchor_keyframes(positive, vae, guides, frame_count, width, height):
+    """Keyframe Anchor mode: pin clean anchor images inside a Ref2VA clip.
+
+    Each guide ``{"frame": ref descriptor, "frame_idx": int}`` is cover-cropped
+    to the clip canvas, VAE encoded and appended to ``minimax_keyframes`` AFTER
+    Motion Context has added its tail blocks, exactly like a chained native
+    MiniMaxH3AddGuide. The clip still inherits real motion from the previous
+    tail, but is pulled back to a clean, independently generated frame, so
+    tone/contrast drift cannot compound across clips.
+    """
+    if not guides:
+        return positive
+    from .fl2va_engine import _resize as _fl2va_resize
+
+    existing = list(positive[0][1].get("minimax_keyframes", []) or [])
+    added = 0
+    for number, guide in enumerate(guides, start=1):
+        if not isinstance(guide, dict) or guide.get("frame") is None:
+            continue
+        raw_idx = int(guide.get("frame_idx", 0) or 0)
+        idx = raw_idx if raw_idx >= 0 else int(frame_count) + raw_idx
+        if idx < 0 or idx >= int(frame_count):
+            raise ValueError(
+                f"MiniMax H3 Extender: anchor {number} frame_idx {raw_idx} is outside the clip's {int(frame_count)} frames."
+            )
+        image = _load_reference_tensor(guide["frame"])
+        image = _fl2va_resize(image[:1], int(width), int(height), "center")
+        existing.append({"resolved_frame_index": int(idx), "latent": vae.encode(image)})
+        added += 1
+        del image
+    if not added:
+        return positive
+    _LOG.info("MiniMax H3 Extender: Keyframe Anchor appended %d Ref2VA anchor(s).", added)
+    return node_helpers.conditioning_set_values(positive, {"minimax_keyframes": existing})
+
+
+ANCHOR_FRAME_COUNT = 22
+ANCHOR_DEFAULT_POSITION = 0.8
+
+
+def _anchor_cache_path():
+    return _project_temp_root() / "keyframe_anchor_cache.json"
+
+
+def _generate_ref2va_anchor(
+    model, text_encoder, vae, prompt, width, height,
+    ref_items, ref_blocks, picture_slots, video_slots,
+    seed, sampler_name, scheduler, steps,
+):
+    """Keyframe Anchor mode: render one clean still with the SAME Ref2VA model.
+
+    A short (22 frame) Ref2VA shot is sampled from the references + anchor
+    prompt only, never from the previous clip, so the anchor cannot inherit
+    drift. Its middle frame is stored as an internal reference image and
+    returned as a ref descriptor. Results are cached by content key.
+    """
+    key_src = json.dumps({
+        "prompt": str(prompt), "w": int(width), "h": int(height), "seed": int(seed),
+        "steps": int(steps), "sampler": str(sampler_name), "scheduler": str(scheduler),
+        "refs": [str(item.get("id") or item.get("type")) if isinstance(item, dict) else "" for item in (ref_items or [])],
+        "ref_shapes": [list(getattr(item.get("data"), "shape", [])) if isinstance(item, dict) else [] for item in (ref_items or [])],
+    }, sort_keys=True)
+    key = hashlib.sha256(key_src.encode("utf-8")).hexdigest()
+    cache_path = _anchor_cache_path()
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
+    except Exception:
+        cache = {}
+    cached = cache.get(key)
+    if isinstance(cached, dict):
+        desc = _normalize_ref_descriptor(cached)
+        if desc is not None:
+            try:
+                _load_reference_tensor(desc)
+                _LOG.info("MiniMax H3 Extender: Keyframe Anchor cache hit %s.", key[:12])
+                return desc
+            except Exception:
+                pass
+
+    cond, latent = _make_ref2va_conditioning(
+        text_encoder, vae, prompt, width, height, ANCHOR_FRAME_COUNT,
+        ref_items, ref_blocks, picture_slots, video_slots,
+    )
+    sampled = _sample_h3(model, cond, latent, int(seed), str(sampler_name), str(scheduler), int(steps), 1.0)
+    video, _ = _streams_from_latent(sampled, "samples")
+    images = vae.decode(video)
+    if images.ndim == 5:
+        images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
+    frame = images[images.shape[0] // 2].clamp(0, 1)
+    pixels = (frame.cpu().numpy() * 255.0).round().astype("uint8")
+    temp_png = _project_temp_root() / f"anchor_{uuid.uuid4().hex}.png"
+    try:
+        Image.fromarray(pixels).save(temp_png, format="PNG")
+        desc = _store_uploaded_reference(temp_png, f"anchor_{key[:12]}.png")
+    finally:
+        try:
+            temp_png.unlink(missing_ok=True)
+        except Exception:
+            pass
+    del sampled, video, images, cond, latent
+    cache[key] = desc
+    try:
+        cache_path.write_text(json.dumps(cache), encoding="utf-8")
+    except Exception:
+        pass
+    _LOG.info("MiniMax H3 Extender: Keyframe Anchor generated %s.", key[:12])
+    return desc
+
+
 class _BasicGuider(comfy.samplers.CFGGuider):
     def set_conds(self, positive):
         self.inner_set_conds({"positive": positive})
@@ -3074,6 +3183,13 @@ def _parse_clips_json(value: str, generation_mode="ref2va", motion_context=True)
                     "previous_clip"
                     if str(raw.get("first_source") or "manual").lower().strip() == "previous_clip" and i > 0
                     else "manual"
+                ),
+                # Keyframe Anchor mode (fork, Ref2VA only).
+                "anchor_prompt": str(raw.get("anchor_prompt") or ""),
+                "anchor_frame_idx": (
+                    int(raw["anchor_frame_idx"])
+                    if isinstance(raw.get("anchor_frame_idx"), (int, float))
+                    else None
                 ),
             }
         )
@@ -6560,6 +6676,24 @@ class MiniMaxH3Extender:
                 self, model, clip, cfg.get("loras"), i
             )
 
+            # Keyframe Anchor mode (fork): generate this clip's clean anchor
+            # from the references alone, then pin it inside the clip.
+            anchor_prompt = str(cfg.get("anchor_prompt") or "").strip()
+            if anchor_prompt and not cfg.get("guides"):
+                _send_extender_progress(
+                    owner, i, len(clips), "preparing", f"Rendering keyframe anchor {i + 1}/{len(clips)}",
+                )
+                anchor_desc = _generate_ref2va_anchor(
+                    clip_model, clip_text_encoder, vae, anchor_prompt,
+                    resolved_width, resolved_height,
+                    clip_ref_items, clip_ref_blocks, clip_picture_slots, clip_video_slots,
+                    cfg["seed"], sampler_name, scheduler, steps,
+                )
+                anchor_idx = cfg.get("anchor_frame_idx")
+                if anchor_idx is None:
+                    anchor_idx = int(round((int(frame_count) - 1) * ANCHOR_DEFAULT_POSITION))
+                cfg["guides"] = [{"frame": anchor_desc, "frame_idx": int(anchor_idx)}]
+
             positive, latent = _make_ref2va_conditioning(
                 clip_text_encoder,
                 vae,
@@ -6627,6 +6761,12 @@ class MiniMaxH3Extender:
                     int(source_trim), int(audio_tokens), int(source_trim),
                 )
                 del source_context, source_guide_latent, motion_positive, base_positive
+
+            # Keyframe Anchor mode (fork): optional clean anchors in Ref2VA.
+            positive = _append_ref2va_anchor_keyframes(
+                positive, vae, cfg.get("guides"), frame_count,
+                resolved_width, resolved_height,
+            )
 
             _send_extender_progress(
                 owner,
